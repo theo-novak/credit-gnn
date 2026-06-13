@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Credit Contagion Networks - Interactive Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/@stlite/mountable@0.73.0/build/stlite.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script>
+stlite.mount(
+  {
+    requirements: ["plotly", "scipy"],
+    entrypoint: "app.py",
+    files: {
+      "app.py": `
+import numpy as np
+import streamlit as st
+import plotly.graph_objects as go
+
+st.set_page_config(layout="wide")
+st.title("Credit Contagion Networks: GNNs for corporate default risk")
+st.caption("Browser demo - a synthetic corporate firm graph (supplier/customer + "
+           "common-creditor edges), all maths in pure NumPy (Pyodide). The full project "
+           "trains a torch GraphSAGE and GAT plus an XGBoost tabular baseline; PyTorch and "
+           "XGBoost cannot run in the browser, so here a one-layer GraphSAGE (mean "
+           "neighbour aggregation + logistic head) is trained by NumPy gradient descent, "
+           "alongside a graph-blind logistic baseline and the closed-form Altman-Z rule. "
+           "It reproduces the methodology end-to-end and the same honest punchline: the "
+           "graph adds real signal over the graph-blind model, but a simple un-fit Altman-Z "
+           "rule remains a tough, if poorly calibrated, ranker.")
+
+PALETTE = ["#636EFA", "#EF553B", "#00CC96", "#AB63FA", "#FFA15A", "#19D3F3"]
+
+with st.sidebar:
+    st.header("Set-up")
+    n_firms = st.slider("Firms (nodes)", 80, 320, 180, 20)
+    cs = st.slider("Contagion strength", 0.0, 0.95, 0.85, 0.05)
+    mean_deg = st.slider("Mean degree", 2.0, 6.0, 4.0, 0.5)
+    epochs = st.slider("GD epochs", 100, 600, 300, 50)
+    seed = st.slider("Seed", 0, 50, 42, 1)
+
+def row_norm(A):
+    d = A.sum(1, keepdims=True)
+    return A / np.where(d > 0, d, 1.0)
+
+# == Synthetic firm graph with contagion (matches the package generator) =======
+def generate_graph(n, n_sectors, mean_deg, cs, seed):
+    rng = np.random.default_rng(seed)
+    sector = rng.integers(0, n_sectors, size=n)
+    sstress = rng.normal(0, 1, size=n_sectors)
+    lev = rng.normal(sstress[sector]*0.6, 1.0, n)
+    cov = rng.normal(-sstress[sector]*0.5, 1.0, n)
+    pro = rng.normal(-sstress[sector]*0.5, 1.0, n)
+    siz = rng.normal(0, 1.0, n)
+    liq = rng.normal(-sstress[sector]*0.3, 1.0, n)
+    Xt = np.column_stack([lev, cov, pro, siz, liq])
+    Xt = (Xt - Xt.mean(0)) / (Xt.std(0) + 1e-8)
+    X = Xt + rng.normal(0, 0.7, Xt.shape)
+    X = (X - X.mean(0)) / (X.std(0) + 1e-8)
+    A = np.zeros((n, n))
+    for i in range(n):
+        k = rng.poisson(mean_deg)
+        for _ in range(k):
+            if rng.random() < 0.6:
+                cand = np.where(np.abs(sector - sector[i]) <= 1)[0]
+            else:
+                cand = np.arange(n)
+            cand = cand[cand != i]
+            if len(cand) == 0:
+                continue
+            j = int(rng.choice(cand))
+            w = abs(rng.normal(1.0, 0.3))
+            A[i, j] += w; A[j, i] += w
+    for s in range(n_sectors):
+        mem = np.where(sector == s)[0]
+        for a in range(len(mem)):
+            for b in range(a+1, len(mem)):
+                if rng.random() < 0.03:
+                    w = abs(rng.normal(0.8, 0.2))
+                    A[mem[a], mem[b]] += w; A[mem[b], mem[a]] += w
+    np.fill_diagonal(A, 0.0)
+    lin = Xt @ np.array([0.7, -0.5, -0.6, -0.30, -0.35])
+    inter = 0.8 * np.maximum(Xt[:,0], 0) * np.maximum(-Xt[:,1], 0)
+    fund = lin + inter
+    shock = rng.normal(0, 1, n)
+    drivers = fund + 0.8*shock
+    P = row_norm(A)
+    prop = np.linalg.solve(np.eye(n) - cs*P, drivers) - drivers
+    prop = (prop - prop.mean()) / (prop.std() + 1e-8)
+    latent = fund + 1.6*cs*prop
+    latent = (latent - latent.mean()) / (latent.std() + 1e-8)
+    a0 = np.log(0.15/0.85)
+    pd_true = 1.0/(1.0+np.exp(-(a0 + 1.5*latent)))
+    y = (rng.random(n) < pd_true).astype(int)
+    return X, sector, A, y, pd_true
+
+n_sectors = 11
+X, sector, A, y, pd_true = generate_graph(n_firms, n_sectors, mean_deg, cs, seed)
+n = n_firms
+oh = np.eye(n_sectors)[sector]
+Xnode = np.column_stack([X, oh])
+
+# == Stratified node split =====================================================
+def split(y, frac, seed):
+    rng = np.random.default_rng(seed)
+    tr, te = [], []
+    for c in (0, 1):
+        idx = np.where(y == c)[0]; rng.shuffle(idx)
+        cut = int(len(idx)*frac)
+        tr += idx[:cut].tolist(); te += idx[cut:].tolist()
+    return np.sort(np.array(tr)), np.sort(np.array(te))
+
+tr, te = split(y, 0.6, seed)
+
+def sigmoid(z):
+    return 1.0/(1.0+np.exp(-np.clip(z, -30, 30)))
+
+# == Logistic baseline (graph-blind) ===========================================
+def fit_logistic(Xm, yv, idx, epochs, lr=0.3, l2=1e-3, seed=0):
+    nf = Xm.shape[1]
+    w = np.zeros(nf); b = 0.0
+    pos = yv[idx].sum(); neg = len(idx)-pos
+    cw = np.where(yv[idx] == 1, neg/max(pos,1), 1.0)
+    Xi, yi = Xm[idx], yv[idx]
+    for _ in range(epochs):
+        p = sigmoid(Xi @ w + b)
+        g = (p - yi) * cw
+        w -= lr*(Xi.T @ g/len(Xi) + l2*w)
+        b -= lr*g.mean()
+    return w, b
+
+wb, bb = fit_logistic(Xnode, y, tr, epochs)
+tab_prob = sigmoid(Xnode @ wb + bb)
+
+# == One-layer GraphSAGE in NumPy (mean aggregation + logistic head) ============
+def fit_sage(Xm, A, yv, idx, epochs, hidden=16, lr=0.05, l2=1e-3, seed=0):
+    rng = np.random.default_rng(seed)
+    Pn = row_norm(A)
+    nf = Xm.shape[1]
+    Ws = rng.normal(0, 0.1, (nf, hidden))
+    Wn = rng.normal(0, 0.1, (nf, hidden))
+    wh = rng.normal(0, 0.1, hidden); bh = 0.0
+    pos = yv[idx].sum(); neg = len(idx)-pos
+    cw_all = np.where(yv == 1, neg/max(pos,1), 1.0)
+    mask = np.zeros(len(yv)); mask[idx] = 1.0
+    cw = cw_all * mask
+    nbr = Pn @ Xm
+    for _ in range(epochs):
+        pre = Xm @ Ws + nbr @ Wn          # (n, hidden)
+        h = np.maximum(pre, 0.0)          # ReLU
+        logit = h @ wh + bh
+        p = sigmoid(logit)
+        d = (p - yv) * cw                 # only train nodes contribute
+        gwh = h.T @ d / max(mask.sum(),1) + l2*wh
+        gbh = d.sum()/max(mask.sum(),1)
+        dh = np.outer(d, wh) * (pre > 0)
+        gWs = Xm.T @ dh / max(mask.sum(),1) + l2*Ws
+        gWn = (Pn @ Xm).T @ dh / max(mask.sum(),1) + l2*Wn
+        wh -= lr*gwh; bh -= lr*gbh; Ws -= lr*gWs; Wn -= lr*gWn
+    pre = Xm @ Ws + nbr @ Wn
+    h = np.maximum(pre, 0.0)
+    return sigmoid(h @ wh + bh)
+
+sage_prob = fit_sage(Xnode, A, y, tr, epochs, seed=seed)
+
+# == Altman-Z (un-fit closed form on the accounting features) ==================
+def altman(X):
+    z = 1.2*X[:,4] + 1.4*X[:,2] + 1.0*X[:,1] - 1.6*X[:,0] + 0.6*X[:,3]
+    s = -z; s = (s - s.mean())/(s.std()+1e-8)
+    return sigmoid(s)
+alt_prob = altman(X)
+
+# == Metrics ===================================================================
+def auc(yt, sc):
+    pos = sc[yt==1]; neg = sc[yt==0]
+    if len(pos)==0 or len(neg)==0:
+        return 0.5
+    order = np.argsort(sc); ranks = np.empty(len(sc)); ranks[order] = np.arange(1, len(sc)+1)
+    rp = ranks[yt==1].sum()
+    return float((rp - len(pos)*(len(pos)+1)/2)/(len(pos)*len(neg)))
+
+def brier(yt, p):
+    return float(np.mean((p-yt)**2))
+
+def roc(yt, sc):
+    order = np.argsort(-sc); yy = yt[order]
+    tp = np.cumsum(yy); fp = np.cumsum(1-yy)
+    np_ = max(yy.sum(),1); nn = max((1-yy).sum(),1)
+    return np.concatenate([[0],fp/nn]), np.concatenate([[0],tp/np_])
+
+yte = y[te]
+models = {"Altman-Z": alt_prob[te], "Logistic (tabular)": tab_prob[te],
+          "GraphSAGE": sage_prob[te]}
+aucs = {k: auc(yte, v) for k, v in models.items()}
+briers = {k: brier(yte, v) for k, v in models.items()}
+
+# == Eigenvector centrality + spring layout (pure numpy) =======================
+def eig_cent(A, it=200):
+    x = np.ones(A.shape[0])/A.shape[0]
+    for _ in range(it):
+        xn = A @ x; nrm = np.linalg.norm(xn)
+        if nrm < 1e-12: break
+        x = xn/nrm
+    x = np.abs(x); return x/max(x.sum(),1e-12)
+
+def spring(A, it=70, seed=42):
+    rng = np.random.default_rng(seed); m = A.shape[0]
+    pos = rng.normal(0,1,(m,2)); k = 1.0/np.sqrt(m)
+    edges = np.argwhere(np.triu(A,1) > 0)
+    for t in range(it):
+        diff = pos[:,None,:]-pos[None,:,:]
+        dist = np.linalg.norm(diff,axis=2)+1e-6
+        rep = (k*k)/dist; np.fill_diagonal(rep,0)
+        disp = (diff/dist[:,:,None]*rep[:,:,None]).sum(1)
+        for i,j in edges:
+            d = pos[i]-pos[j]; dd = np.linalg.norm(d)+1e-6
+            f = (dd*dd)/k*(d/dd); disp[i]-=f; disp[j]+=f
+        tt = 0.1*(1-t/it); ln = np.linalg.norm(disp,axis=1,keepdims=True)+1e-9
+        pos += disp/ln*np.minimum(ln,tt)
+    return pos
+
+cent = eig_cent(A)
+pos = spring(A, seed=seed)
+
+# full predicted PD (GraphSAGE on all nodes, train nodes shown at their fitted value)
+pd_show = sage_prob.copy()
+
+# == Contagion stress propagation ==============================================
+def propagate(A, base, seed_firm, shock, cs, it=200):
+    Pn = row_norm(A); ext = base.copy()
+    ext[seed_firm] = min(1.0, base[seed_firm]+shock)
+    d = ext.copy()
+    for _ in range(it):
+        dn = np.clip(ext + cs*(Pn @ (d-base)), 0, 1); dn[seed_firm] = ext[seed_firm]
+        if np.max(np.abs(dn-d)) < 1e-9:
+            d = dn; break
+        d = dn
+    return d
+
+tab1, tab2, tab3 = st.tabs(["Credit network", "Model comparison (ROC)", "Contagion stress test"])
+
+# == Tab 1: force-directed network =============================================
+with tab1:
+    edges = np.argwhere(np.triu(A,1) > 0)
+    ex, ey = [], []
+    for i,j in edges:
+        ex += [pos[i,0],pos[j,0],None]; ey += [pos[i,1],pos[j,1],None]
+    sizes = 6 + 40*(cent/max(cent.max(),1e-9))
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=ex, y=ey, mode="lines",
+        line=dict(width=0.4, color="rgba(150,150,160,0.25)"), hoverinfo="none", showlegend=False))
+    fig.add_trace(go.Scatter(x=pos[:,0], y=pos[:,1], mode="markers",
+        marker=dict(size=sizes, color=pd_show, colorscale="Inferno", showscale=True,
+                    colorbar=dict(title="pred PD"), line=dict(width=0.5, color="#222")),
+        text=["sector %d | PD=%.2f | cent=%.3f" % (s,p,c) for s,p,c in zip(sector,pd_show,cent)],
+        hoverinfo="text", showlegend=False))
+    fig.update_layout(template="plotly_dark", height=520,
+        title="Corporate credit network: node size = eigenvector centrality, colour = predicted PD",
+        xaxis=dict(visible=False), yaxis=dict(visible=False))
+    st.plotly_chart(fig, use_container_width=True)
+    p = y.mean(); rand_h = p*p + (1-p)*(1-p)
+    iu = np.triu_indices(n,1); mk = A[iu] > 0
+    homophily = (y[iu[0]][mk] == y[iu[1]][mk]).mean() if mk.sum()>0 else 0.0
+    c1,c2,c3 = st.columns(3)
+    c1.metric("Edges", int((A>0).sum()//2))
+    c2.metric("Edge homophily", "%.3f" % homophily)
+    c3.metric("Random-label baseline", "%.3f" % rand_h)
+    st.markdown(r"""
+Each node is a firm; edges are supplier/customer links and common-creditor overlaps.
+Distress **clusters along the edges** - the edge homophily (fraction of connected firms
+sharing a default label) exceeds the random-label baseline, which is exactly the network
+dependence the GNN is built to exploit. Node size is eigenvector centrality (network
+influence); colour is the GraphSAGE-predicted default probability.
+""")
+
+# == Tab 2: ROC + metric bars ==================================================
+with tab2:
+    fig2 = go.Figure()
+    for i,(name,sc) in enumerate(models.items()):
+        fpr,tpr = roc(yte, sc)
+        fig2.add_trace(go.Scatter(x=fpr,y=tpr,mode="lines",
+            name="%s (AUC=%.3f)" % (name,aucs[name]),
+            line=dict(color=PALETTE[i], width=2)))
+    fig2.add_trace(go.Scatter(x=[0,1],y=[0,1],mode="lines",name="chance",
+        line=dict(color="#888",dash="dot",width=1)))
+    fig2.update_layout(template="plotly_dark", height=420,
+        title="ROC: 12-month credit-distress prediction (held-out firms)",
+        xaxis_title="False positive rate", yaxis_title="True positive rate",
+        legend=dict(orientation="h", y=1.18))
+    st.plotly_chart(fig2, use_container_width=True)
+    names = list(aucs.keys())
+    figb = go.Figure()
+    figb.add_trace(go.Bar(x=names, y=[aucs[k] for k in names], name="AUC", marker_color=PALETTE[0]))
+    figb.add_trace(go.Bar(x=names, y=[briers[k] for k in names], name="Brier (lower=better)", marker_color=PALETTE[1]))
+    figb.update_layout(template="plotly_dark", height=320, barmode="group",
+        title="AUC and Brier by model", legend=dict(orientation="h", y=1.18))
+    st.plotly_chart(figb, use_container_width=True)
+    edge = aucs["GraphSAGE"] - aucs["Logistic (tabular)"]
+    c1,c2,c3 = st.columns(3)
+    c1.metric("GraphSAGE AUC", "%.3f" % aucs["GraphSAGE"])
+    c2.metric("Tabular AUC", "%.3f" % aucs["Logistic (tabular)"])
+    c3.metric("Altman-Z AUC", "%.3f" % aucs["Altman-Z"])
+    if edge > 0:
+        st.success("The graph adds %+.3f AUC over the graph-blind tabular model - real network signal." % edge)
+    else:
+        st.warning("On this draw the graph does not add over the tabular model (%+.3f AUC)." % edge)
+    st.markdown(r"""
+GraphSAGE aggregates each firm's neighbours, so it sees distress arriving along the supply
+chain that a firm's own books do not reveal - and it **beats the graph-blind tabular
+model** on AUC. The honest twist: the un-fit **Altman-Z** rule (zero fitted parameters) is
+a stubbornly strong *ranker*, often matching the GNN on AUC while being far worse
+calibrated (higher Brier). The GNN's precise value is better ranking than a fitted tabular
+model plus well-calibrated probabilities - not a magic alpha.
+""")
+
+# == Tab 3: contagion stress test ==============================================
+with tab3:
+    central = int(np.argmax(cent))
+    seed_firm = st.slider("Seed firm to distress (default = most central)", 0, n-1, central)
+    shock = st.slider("Shock size (PD bump)", 0.2, 1.0, 1.0, 0.1)
+    stressed = propagate(A, pd_true, seed_firm, shock, cs)
+    delta = stressed - pd_true
+    others = np.ones(n, bool); others[seed_firm] = False
+    figs = go.Figure()
+    figs.add_trace(go.Scatter(x=ex, y=ey, mode="lines",
+        line=dict(width=0.4, color="rgba(150,150,160,0.2)"), hoverinfo="none", showlegend=False))
+    figs.add_trace(go.Scatter(x=pos[:,0], y=pos[:,1], mode="markers",
+        marker=dict(size=6+40*(cent/max(cent.max(),1e-9)), color=delta, colorscale="Reds",
+                    showscale=True, colorbar=dict(title="PD rise"), line=dict(width=0.5, color="#222")),
+        text=["dPD=%.3f" % d for d in delta], hoverinfo="text", showlegend=False))
+    figs.add_trace(go.Scatter(x=[pos[seed_firm,0]], y=[pos[seed_firm,1]], mode="markers",
+        marker=dict(size=18, color="#19D3F3", symbol="star", line=dict(width=1,color="#fff")),
+        name="seed firm"))
+    figs.update_layout(template="plotly_dark", height=480,
+        title="Distress cascade from the seeded firm (colour = PD increase)",
+        xaxis=dict(visible=False), yaxis=dict(visible=False), showlegend=False)
+    st.plotly_chart(figs, use_container_width=True)
+    c1,c2,c3 = st.columns(3)
+    c1.metric("Direct neighbours", int((A[seed_firm]>0).sum()))
+    c2.metric("2nd-order amplification", "%.2f" % delta[others].sum())
+    c3.metric("Firms affected", "%.1f%%" % (100*(delta[others]>0.01).mean()))
+    st.markdown(r"""
+Distress propagates with the same linear contagion operator that generates the labels: a
+firm inherits a share of its neighbours' distress, iterated to a fixed point (a
+DebtRank-style cascade). Seeding a **highly central** firm produces large second-order
+amplification - risk that a firm-by-firm, graph-blind view would entirely miss. Drag the
+sliders to seed a different firm or change the shock and watch the cascade spread.
+""")
+`
+    }
+  },
+  document.getElementById("root")
+);
+</script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "credit_gnn"
+version = "0.1.0"
+description = "Graph neural networks for corporate credit-default contagion on a firm-level network"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.3",
+    "xgboost>=2.0",
+    "plotly>=5.18",
+    "streamlit>=1.30",
+    "pydantic>=2.5",
+    "typer>=0.9",
+    "rich>=13.7",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4", "ruff>=0.1", "pytest-cov"]
+
+[project.scripts]
+creditgnn = "credit_gnn.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/credit_gnn"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
